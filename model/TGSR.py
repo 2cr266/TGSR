@@ -174,7 +174,7 @@ class IntraGroupSelfAttention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=False)
         self.group_size = group_size
 
-    def forward(self, normed_x, idx_last, k_global, v_global):
+    def forward(self, normed_x, idx_last, k_global, v_global, assignments=None):
         x = normed_x
         B, N, _ = x.shape
 
@@ -196,7 +196,20 @@ class IntraGroupSelfAttention(nn.Module):
         paded_v = torch.cat((v, v.index_select(1, tail)), dim=-2)
         paded_v = paded_v.unfold(-2, 2 * gs, gs)
         paded_v = rearrange(paded_v, "b ng (h d) gs -> b ng h gs d", h=self.heads)
-        out1 = F.scaled_dot_product_attention(paded_q, paded_k, paded_v)
+        routing_bias = None
+        if self.training and assignments is not None:
+            # Sorting selects candidate windows. Keep the soft Gumbel probabilities
+            # in the graph and mirror the exact K/V permutation and tail padding.
+            probs = assignments.gather(1, idx_last.expand_as(assignments))
+            probs = torch.cat((probs, probs.index_select(1, tail)), dim=1)
+            windows = probs.unfold(1, 2 * gs, gs)  # [B, ng, states, 2*gs]
+            # The first gs positions are the queries. Adding log(P_q @ P_k^T)
+            # weights attention by same-state probability before normalization.
+            affinity = windows[..., :gs].transpose(-2, -1) @ windows
+            bias = affinity.clamp_min(torch.finfo(affinity.dtype).tiny).log()
+            routing_bias = bias.to(paded_q.dtype).unsqueeze(2)  # shared across heads
+
+        out1 = F.scaled_dot_product_attention(paded_q, paded_k, paded_v, attn_mask=routing_bias)
 
         if k_global.dim() == 3:
             k_global = k_global.reshape(1, 1, *k_global.shape).expand(B, ng, -1, -1, -1)
@@ -316,7 +329,7 @@ class GroupedMultiAttention(nn.Module):
                 'hw': (h, w),
             }
 
-        y = self.igsa(x, idx_last, k_global, v_global)
+        y = self.igsa(x, idx_last, k_global, v_global, assignments=assignments)
         y = rearrange(y, 'b (h w) c->b c h w', h=h).contiguous()
         y = self.conv1x1(y)
         x = residual + rearrange(y, 'b c h w->b (h w) c')
