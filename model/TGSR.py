@@ -189,10 +189,11 @@ class IntraGroupSelfAttention(nn.Module):
 
         paded_q = torch.cat((q, torch.flip(q[:, N - pad_n:N, :], dims=[-2])), dim=-2)
         paded_q = rearrange(paded_q, "b (ng gs) (h d) -> b ng h gs d", ng=ng, h=self.heads)
-        paded_k = torch.cat((k, torch.flip(k[:, N - pad_n - gs:N, :], dims=[-2])), dim=-2)
+        tail = N - 1 - torch.arange(pad_n + gs, device=x.device) % N
+        paded_k = torch.cat((k, k.index_select(1, tail)), dim=-2)
         paded_k = paded_k.unfold(-2, 2 * gs, gs)
         paded_k = rearrange(paded_k, "b ng (h d) gs -> b ng h gs d", h=self.heads)
-        paded_v = torch.cat((v, torch.flip(v[:, N - pad_n - gs:N, :], dims=[-2])), dim=-2)
+        paded_v = torch.cat((v, v.index_select(1, tail)), dim=-2)
         paded_v = paded_v.unfold(-2, 2 * gs, gs)
         paded_v = rearrange(paded_v, "b ng (h d) gs -> b ng h gs d", h=self.heads)
         out1 = F.scaled_dot_product_attention(paded_q, paded_k, paded_v)
@@ -273,8 +274,10 @@ class GroupedMultiAttention(nn.Module):
             x_means = None
         else:
             if not self.initted:
-                pad_n = self.num_tokens - N % self.num_tokens
-                paded_x = torch.cat((x, torch.flip(x[:, N - pad_n:N, :], dims=[-2])), dim=-2)
+                pad_n = (-N) % self.num_tokens
+                # Small feature maps may need more than one full copy.
+                extra = torch.arange(pad_n, device=x.device) % N
+                paded_x = torch.cat((x, x.index_select(1, N - 1 - extra)), dim=1)
                 x_means = torch.mean(rearrange(paded_x, 'b (cnt n) c->cnt (b n) c', cnt=self.num_tokens), dim=-2).detach()
             else:
                 x_means = self.means.detach()
@@ -379,6 +382,7 @@ def patch_reverse(crop_x, x, step, ps):
     """
     b, c, h, w = x.size()
     output = torch.zeros_like(x)
+    coverage = x.new_zeros((h, w))
     index = 0
     for i in range(0, h + step - ps, step):
         top = i
@@ -393,20 +397,9 @@ def patch_reverse(crop_x, x, step, ps):
                 left = w - ps
                 right = w
             output[:, :, top:down, left:right] += crop_x[:, index]
+            coverage[top:down, left:right] += 1
             index += 1
-    for i in range(step, h + step - ps, step):
-        top = i
-        down = i + ps - step
-        if top + ps > h:
-            top = h - ps
-        output[:, :, top:down, :] /= 2
-    for j in range(step, w + step - ps, step):
-        left = j
-        right = j + ps - step
-        if left + ps > w:
-            left = w - ps
-        output[:, :, :, left:right] /= 2
-    return output
+    return output / coverage
 
 
 class PreNorm(nn.Module):
@@ -508,7 +501,8 @@ class LightweightWindowSelfAttention(nn.Module):
             PreNorm(dim, ConvFFN(dim, mlp_dim))])
 
     def forward(self, x, ps):
-        step = ps - 2
+        ps = min(ps, *x.shape[-2:])
+        step = max(1, ps - 2)
         crop_x, nh, nw = patch_divide(x, step, ps)  # (b, n, c, ps, ps)
         b, n, c, ph, pw = crop_x.shape
         crop_x = rearrange(crop_x, 'b n c h w -> (b n) (h w) c')
@@ -664,7 +658,7 @@ class DegradationAwareReconstruction(nn.Module):
                 self.last_tde_vis = block_vis
         return x
 
-    def forward(self, x, kernel, return_vis=False):
+    def forward(self, x, kernel, return_vis=False, return_aux=False):
         lr = x
         tde_out = self.tde(
             lr,
@@ -698,6 +692,8 @@ class DegradationAwareReconstruction(nn.Module):
         else:
             out = self.lrelu(self.pixel_shuffle(self.upconv(x)))
         out = self.last_conv(out) + base
+        if return_aux and not return_vis:
+            return out, tde_out
 
         if return_vis:
             tde_vis = None
@@ -809,9 +805,14 @@ class Estimator(nn.Module):
         # K = F.softmax(K.flatten(start_dim=1), dim=1)
         # K = K.view(batch, 1, self.ksize, self.ksize)
 
-        K = K / torch.sum(K, dim=(2, 3), keepdim=True)
-
-        return K
+        # Zero inputs can yield an all-zero kernel. Use the identity PSF
+        # when the estimated kernel cannot be normalized to unit mass.
+        mass = K.sum(dim=(2, 3), keepdim=True)
+        zero_mass = mass == 0
+        normalized = K / mass.masked_fill(zero_mass, 1)
+        identity = torch.zeros_like(K)
+        identity[..., self.ksize // 2, self.ksize // 2] = 1
+        return torch.where(zero_mass, identity, normalized)
 
 
 class CLS(nn.Module):
@@ -836,7 +837,7 @@ class CLS(nn.Module):
         cls_feats = self.reduce_feature(x)
         kernel_P = torch.exp(self.grad_filter(cls_feats))
         kernel_P = kernel_P - kernel_P.mean(dim=(2, 3), keepdim=True)
-        clear_features = torch.zeros(cls_feats.size()).to(x.device)
+        clear_features = torch.zeros_like(cls_feats)
         ks = kernel.shape[-1]
         dim = (ks, ks, ks, ks)
         feature_pad = F.pad(cls_feats, dim, "replicate")
@@ -870,6 +871,8 @@ class TGSR(nn.Module):
 
         self.ksize = kernel_size
         self.scale = upscale
+        if upscale not in (1, 2, 3, 4):
+            raise ValueError("upscale must be 1, 2, 3, or 4")
 
         if kernel_size == 21:
             filter_structures = [11, 7, 5, 1]  # for iso kernels all
@@ -878,7 +881,7 @@ class TGSR(nn.Module):
         elif kernel_size == 31:
             filter_structures = [11, 9, 7, 5, 3]  # for aniso kernels x4
         else:
-            print("Please check your kernel size, or reset a group filters for DDLK")
+            raise ValueError("kernel_size must be 11, 21, or 31")
 
         self.reconstruction = DegradationAwareReconstruction(
             in_chans=in_nc,
@@ -898,21 +901,20 @@ class TGSR(nn.Module):
             sr, tde_vis = self.reconstruction(lr, kernel.detach(), return_vis=True)
             return sr, {'kernel': kernel, 'tde': tde_vis}
 
-        sr = self.reconstruction(lr, kernel.detach())
-
         if return_aux:
-            return sr, {'kernel': kernel}
-        return sr
+            sr, tde = self.reconstruction(lr, kernel.detach(), return_aux=True)
+            return sr, {'kernel': kernel, 'tde': tde}
+        return self.reconstruction(lr, kernel.detach())
 
     def export_tde_visualization_inputs(self, lr, out_dir, prefix='tde', sample_idx=0):
         was_training = self.training
         self.eval()
-        with torch.no_grad():
-            _, aux = self.forward(lr, return_vis=True)
-            paths = save_tde_visualization_inputs(lr, aux['tde'], out_dir, prefix, sample_idx)
-        if was_training:
-            self.train()
-        return paths
+        try:
+            with torch.no_grad():
+                _, aux = self.forward(lr, return_vis=True)
+                return save_tde_visualization_inputs(lr, aux['tde'], out_dir, prefix, sample_idx)
+        finally:
+            self.train(was_training)
 
 
 def _npy_shape_repr(shape):

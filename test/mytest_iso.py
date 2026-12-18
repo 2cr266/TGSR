@@ -1,117 +1,86 @@
+"""Evaluate the existing isotropic blur sweep on a directory of HR images."""
+import argparse
+import math
+import sys
+from pathlib import Path
 
-from option.option_vqdam_test import args
-
-from testmodel.cdcl.blindsr import BlindSR
-from utils import utility, degradation
-from data.srdataset import SRDataset
-from torch.utils.data import DataLoader
 import torch
-import random
-import os
+import torch.nn.functional as F
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from inference import load_image, load_model, reconstruct
 
 
-def load_model(model, model_path, model_name):
-    if os.path.isfile(model_path):
-        print("Loading model", model_name, "from", model_path)
-        checkpoint = torch.load(model_path,map_location=None)
-        # model.load_state_dict(checkpoint['state_dict'])
-        model.load_state_dict(checkpoint, strict=False)
-    else:
-        print("Model path does not exist:", model_path)
+def degrade(hr, scale, sigma):
+    """Apply reflection-padded Gaussian blur and antialiased bicubic downsampling."""
+    if min(hr.shape[-2:]) < 2 * scale + 11:
+        raise ValueError("HR image too small for cropped SSIM at this scale.")
+    if sigma > 0:
+        axis = torch.arange(-10, 11, device=hr.device, dtype=hr.dtype)
+        gaussian = torch.exp(-0.5 * (axis / sigma).square())
+        gaussian = gaussian / gaussian.sum()
+        kernel = torch.outer(gaussian, gaussian).expand(3, 1, 21, 21)
+        hr = F.conv2d(F.pad(hr, (10,) * 4, mode="reflect"), kernel, groups=3)
+    h, w = hr.shape[-2:]
+    lr = F.interpolate(hr, size=(h // scale, w // scale), mode="bicubic",
+                       align_corners=False, antialias=True)
+    return lr.clamp(0, 1).mul(255).round().div(255)
 
 
+def scores(sr, hr, scale):
+    """Compute per-image PSNR and valid-window SSIM on cropped 8-bit luminance."""
+    if sr.shape != hr.shape or min(hr.shape[-2:]) < 2 * scale + 11:
+        raise ValueError("Expected matching images with at least 11 pixels per side after cropping.")
+    rgb = torch.cat([sr, hr]).clamp(0, 1).mul(255).round().double()
+    weights = rgb.new_tensor([65.738, 129.057, 25.064]) / 256
+    y = (rgb * weights.view(1, 3, 1, 1)).sum(1, keepdim=True) + 16
+    x, ref = y[:, :, scale:-scale, scale:-scale].chunk(2)
+    mse = (x - ref).square().mean()
+    psnr = 10 * torch.log10(255 ** 2 / mse)
+
+    axis = torch.arange(-5, 6, device=y.device, dtype=y.dtype)
+    g = torch.softmax(-0.5 * (axis / 1.5).square(), dim=0)
+    window = torch.outer(g, g).view(1, 1, 11, 11)
+    moments = torch.cat([x, ref, x.square(), ref.square(), x * ref])
+    mx, my, xx, yy, xy = F.conv2d(moments, window).chunk(5)
+    c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+    luminance = (2 * mx * my + c1) / (mx.square() + my.square() + c1)
+    contrast = (2 * (xy - mx * my) + c2) / (xx - mx.square() + yy - my.square() + c2)
+    return psnr.item(), (luminance * contrast).mean().item()
+
+
+@torch.inference_mode()
 def main():
-    if args.seed is not None:
-        random.seed(args.seed)
-    torch.manual_seed(args.seed)
-
-    model_paths = [
-        '',
-    ]
-    model_names = [
-        ''
-    ]
-
-    models = [TGSR(upscale=4).cuda() for _ in range(len(model_paths))]
-    # model_path = ''
-    # model = TGSR(args)
-    # model.load_state_dict(torch.load(""))
-    # model.load_state_dict(torch.load(model_paths), strict=False)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    # model = model.to(device)
-    # model.eval()
-
-    for model, model_path, model_name in zip(models, model_paths, model_names):
-        load_model(model, model_path, model_name)
-
-    # creat test dataset and load
-    Test_List = ["Set5", 'Set14', "B100", "Urban100"]
-    sigmas = [ 0,1.2,2.4,3.6]  # x4
-    # sigmas = [1.2]  # x4
-
-    for name in Test_List:
-        dataset_test = SRDataset(args, name=name, train=True)
-        dataloader_test = DataLoader(dataset=dataset_test, batch_size=1, shuffle=False, num_workers=4, pin_memory=True,
-                                     drop_last=False)
-
-        for i in range(0, len(sigmas)):
-            sigma = sigmas[i]
-            if sigma == 0:
-                degrade = degradation.BicubicDegradation(args.scale)
-            else:
-                degrade = degradation.StableIsoDegradation(args.scale, sigma)
-            print(f"Degradation parameters:")
-            print("Sigma=", sigma)
-
-            # model_list = models[:]
-
-            batch_deg_test(dataloader_test, model, args, degrade)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", required=True, type=Path)
+    parser.add_argument("--hr", type=Path, default=Path("datasets/Set5/HR"))
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--scale", type=int, choices=(2, 3, 4), default=4)
+    parser.add_argument("--sigmas", nargs="+", type=float, default=[0, 1.2, 2.4, 3.6])
+    args = parser.parse_args()
+    if any(s < 0 or not math.isfinite(s) for s in args.sigmas):
+        parser.error("blur widths must be finite and non-negative")
+    paths = sorted(p for p in args.hr.glob("*") if p.is_file() and p.suffix.lower() in {".png", ".bmp", ".jpg", ".jpeg"})
+    if not paths:
+        parser.error(f"No HR images found in {args.hr}")
+    model = load_model(args.checkpoint, args.scale, args.device)
+    device = next(model.parameters()).device
+    for sigma in args.sigmas:
+        total_psnr = total_ssim = 0.0
+        for path in paths:
+            hr = load_image(path).to(device)
+            h, w = hr.shape[-2:]
+            hr = hr[..., :h - h % args.scale, :w - w % args.scale]
+            lr = degrade(hr, args.scale, sigma)
+            sr = reconstruct(model, lr)
+            psnr, ssim = scores(sr, hr, args.scale)
+            total_psnr += psnr
+            total_ssim += ssim
+        count = len(paths)
+        print(f"sigma={sigma:g} images={count} PSNR={total_psnr / count:.4f} SSIM={total_ssim / count:.6f}")
 
 
-def batch_deg_test(test_loader, model, args, degrade):
-    with torch.no_grad():
-        test_psnr_list = 0
-        test_ssim_list = 0
-
-        for batch, (hr, _) in enumerate(test_loader):
-            hr = hr.cuda(non_blocking=True)
-
-
-            hr = crop_border_test(hr, args.scale)
-
-            hr = hr.unsqueeze(1)
-            lr = degrade(hr)
-
-            hr = hr[:, 0, ...]
-            lr = lr[:, 0, ...]
-
-            hr = utility.quantize(hr, args.rgb_range)
-            # lr = lr / 255.
-            # for i, model in enumerate(model_list):
-            model.eval()
-
-            sr = model(lr)
-            # sr = sr * 255.
-
-            sr = utility.quantize(sr, args.rgb_range)
-
-            test_psnr_list = utility.calc_psnr(sr, hr, args.scale, args.rgb_range, benchmark=True)
-            test_ssim_list = utility.calc_ssim(sr, hr, args.scale, benchmark=True)
-
-        # for i in range(len(model_list)):
-            # print("Model: {}, PSNR: {}, SSIM: {}".format(model_name_list[i], test_psnr_list[i] / len(test_loader),
-            #                                              test_ssim_list[i] / len(test_loader)))
-        print("{:.2f}/{:.4f}".format(test_psnr_list,test_ssim_list))
-
-
-
-def crop_border_test(img, scale):
-    b, c, h, w = img.size()
-
-    img = img[:, :, :int(h // scale * scale), :int(w // scale * scale)]
-
-    return img
-
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

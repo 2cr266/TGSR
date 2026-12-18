@@ -118,7 +118,7 @@ def flow_warp(x, flow, interp_mode="bilinear", padding_mode="zeros"):
     assert x.size()[-2:] == flow.size()[1:3]
     B, C, H, W = x.size()
     # mesh grid
-    grid_y, grid_x = torch.meshgrid(torch.arange(0, H), torch.arange(0, W))
+    grid_y, grid_x = torch.meshgrid(torch.arange(H), torch.arange(W), indexing="ij")
     grid = torch.stack((grid_x, grid_y), 2).float()  # W(x), H(y), 2
     grid.requires_grad = False
     grid = grid.type_as(x)
@@ -127,5 +127,6 @@ def flow_warp(x, flow, interp_mode="bilinear", padding_mode="zeros"):
     vgrid_x = 2.0 * vgrid[:, :, :, 0] / max(W - 1, 1) - 1.0
     vgrid_y = 2.0 * vgrid[:, :, :, 1] / max(H - 1, 1) - 1.0
     vgrid_scaled = torch.stack((vgrid_x, vgrid_y), dim=3)
-    output = F.grid_sample(x, vgrid_scaled, mode=interp_mode, padding_mode=padding_mode)
+    # The W-1 and H-1 normalization above maps pixel centers to the corners.
+    output = F.grid_sample(x, vgrid_scaled, mode=interp_mode, padding_mode=padding_mode, align_corners=True)
     return output

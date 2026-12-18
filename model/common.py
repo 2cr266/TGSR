@@ -54,11 +54,8 @@ class ResBlock(nn.Module):
                 m.append(act)
 
         self.body = nn.Sequential(*m)
-        # self.res_scale = res_scale
+        self.res_scale = res_scale
 
     def forward(self, x):
-        res = self.body(x)
-        res += x
-
-        return res
+        return x + self.body(x) * self.res_scale
 

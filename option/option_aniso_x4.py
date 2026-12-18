@@ -1,5 +1,14 @@
 import argparse
 
+
+def parse_bool(value):
+    if value.lower() in ("true", "1", "yes", "on"):
+        return True
+    if value.lower() in ("false", "0", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError("expected a boolean value")
+
+
 parser = argparse.ArgumentParser(description='Classic options')
 
 # Hardware specifications
@@ -12,7 +21,7 @@ parser.add_argument('--seed', type=int, default=1,
 
 
 # Data specifications
-parser.add_argument('--data_dir', type=str, default='/hy-tmp/datasets',
+parser.add_argument('--data_dir', type=str, default='datasets',
                     help='dataset directory')
 parser.add_argument('--data_train', type=str, default='DF2K',
                     help='train dataset name')
@@ -30,30 +39,30 @@ parser.add_argument('--rgb_range', type=int, default=255,
                     help='maximum value of RGB')
 parser.add_argument('--n_colors', type=int, default=3,
                     help='number of color channels to use')
-parser.add_argument('--augment', type=bool, default=True,
+parser.add_argument('--augment', type=parse_bool, default=True,
                     help='use data augmentation')
 parser.add_argument('--repeat', type=int, default=9,
                     help='image repeat in dataloader')
-parser.add_argument('--patch_cut', type=bool, default=True,
+parser.add_argument('--patch_cut', type=parse_bool, default=True,
                     help='image repeat in dataloader')
-parser.add_argument('--patch_cut_two', type=bool, default=False,
+parser.add_argument('--patch_cut_two', type=parse_bool, default=False,
                     help='image two cut in training dataloader')
 
 
 # Degradation specifications
 parser.add_argument('--kernel_size', type=int, default=21,
                     help='size of blur kernels')
-parser.add_argument('--blur_type_prob', type=list, default=[0, 1],
+parser.add_argument('--blur_type_prob', nargs='+', type=float, default=[0, 1],
                     help='prob of blur type')
-parser.add_argument('--blur_type_list', type=list, default=['iso_gaussian', 'aniso_gaussian'],
+parser.add_argument('--blur_type_list', nargs='+', type=str, default=['iso_gaussian', 'aniso_gaussian'],
                     help='list of blur type')
 parser.add_argument('--sigma_min', type=float, default=0.2,
                     help='')
 parser.add_argument('--sigma_max', type=float, default=4.0,
                     help='')
-parser.add_argument('--down_sample_list', type=list, default=['nearest', 'area', 'bilinear', 'bicubic'],
+parser.add_argument('--down_sample_list', nargs='+', type=str, default=['nearest', 'area', 'bilinear', 'bicubic'],
                     help='')
-parser.add_argument('--down_sample_prob', type=list, default=[0, 0, 0, 1],
+parser.add_argument('--down_sample_prob', nargs='+', type=float, default=[0, 0, 0, 1],
                     help='')
 parser.add_argument('--noise_min', type=float, default=0.0,
                     help='noise level range')
@@ -61,15 +70,15 @@ parser.add_argument('--noise_max', type=float, default=10.0,
                     help='noise level range')
 
 # pca settings
-parser.add_argument('--pca_path', type=str, default='/home/CATADCLS-main/pca/pca_matrix_x4.pth',
+parser.add_argument('--pca_path', type=str, default='',
                     help='pca path')
 
 # Training specifications
-parser.add_argument('--project_path', type=str, default='/home/CATADCLS-main',
+parser.add_argument('--project_path', type=str, default='.',
                     help='project path')
-parser.add_argument('--resume', type=bool, default=False,
+parser.add_argument('--resume', type=parse_bool, default=False,
                     help='resume from specific checkpoint')
-parser.add_argument('--resume_path', type=str, default='/home/CATADCLS-main/experiment/CATAdcls_2.9M_aniso_x4/model/model_0020.pth.tar',
+parser.add_argument('--resume_path', type=str, default='',
                     help='resume path')
 parser.add_argument('--test_every', type=int, default=1000,
                     help='do test per every N batches')
@@ -115,7 +124,7 @@ parser.add_argument('--save_models', action='store_true',
                     help='save all intermediate models')
 parser.add_argument('--print_every', type=int, default=100,
                     help='how many batches to wait before logging training status')
-parser.add_argument('--save_results', default=False,
+parser.add_argument('--save_results', type=parse_bool, default=False,
                     help='save output results')
 
 args = parser.parse_args()

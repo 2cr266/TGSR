@@ -55,7 +55,8 @@ def inv_fft_kernel_est(ker_f, ker_p):
                       + ker_f[:, :, :, :, 1] * ker_f[:, :, :, :, 1] \
                       + ker_p[:, :, :, :, 0] * ker_p[:, :, :, :, 0] \
                       + ker_p[:, :, :, :, 1] * ker_p[:, :, :, :, 1]
-    # pseudo inverse kernel in flourier domain.
+    # A zero Fourier mode has a zero pseudoinverse.
+    inv_denominator = inv_denominator.masked_fill(inv_denominator == 0, 1)
     inv_ker_f = torch.zeros_like(ker_f)
     inv_ker_f[:, :, :, :, 0] = ker_f[:, :, :, :, 0] / inv_denominator
     inv_ker_f[:, :, :, :, 1] = -ker_f[:, :, :, :, 1] / inv_denominator
@@ -119,13 +120,14 @@ def convert_otf2psf(otf, size):
 def zeroize_negligible_val(k, n=40):
     """Zeroize values that are negligible w.r.t to values in k"""
     # Sort K's values in order to find the n-th largest
-    pc = k.shape[-1] // 2 + 1
+    pc = k.shape[-1] // 2
     k_sorted, indices = torch.sort(k.flatten(start_dim=1))
     # Define the minimum value as the 0.75 * the n-th largest value
-    k_n_min = 0.75 * k_sorted[:, -n - 1]
+    k_n_min = 0.75 * k_sorted[:, -min(n + 1, k_sorted.shape[1])]
     # Clip values lower than the minimum value
     filtered_k = torch.clamp(k - k_n_min.view(-1, 1, 1, 1), min=0, max=1.0)
-    filtered_k[:, :, pc, pc] += 1e-20
+    empty = filtered_k.sum(dim=(-2, -1)) == 0
+    filtered_k[:, :, pc, pc] += empty.to(k.dtype)
     # Normalize to sum to 1
     norm_k = filtered_k / torch.sum(filtered_k, dim=(2, 3), keepdim=True)
     return norm_k

@@ -34,28 +34,40 @@ def save_image(tensor: torch.Tensor, path: Path) -> None:
 
 
 def load_checkpoint(model: torch.nn.Module, path: Path) -> None:
-    checkpoint = torch.load(path, map_location="cpu")
+    if not path.is_file():
+        raise FileNotFoundError(f"TGSR checkpoint not found: {path}. Supply a trained checkpoint for this scale.")
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     state_dict = checkpoint.get("state_dict", checkpoint.get("model", checkpoint))
     state_dict = {key.removeprefix("module."): value for key, value in state_dict.items()}
     model.load_state_dict(state_dict, strict=True)
 
 
-def main() -> None:
-    args = parse_args()
-    device = torch.device(args.device if args.device != "cuda" or torch.cuda.is_available() else "cpu")
-    model = TGSR(upscale=args.scale).to(device).eval()
-    load_checkpoint(model, args.checkpoint)
+def load_model(checkpoint: Path, scale: int, device_name: str) -> TGSR:
+    device = torch.device("cpu" if device_name == "cuda" and not torch.cuda.is_available() else device_name)
+    model = TGSR(upscale=scale)
+    load_checkpoint(model, checkpoint)
+    return model.to(device).eval()
 
-    lr = load_image(args.input).to(device)
+
+@torch.inference_mode()
+def reconstruct(model: TGSR, lr: torch.Tensor) -> torch.Tensor:
     height, width = lr.shape[-2:]
     pad_h = max(0, 32 - height)
     pad_w = max(0, 32 - width)
     if pad_h or pad_w:
         lr = F.pad(lr, (0, pad_w, 0, pad_h), mode="replicate")
 
-    with torch.inference_mode():
-        sr = model(lr)
-    sr = sr[..., : height * args.scale, : width * args.scale]
+    sr = model(lr)[..., : height * model.scale, : width * model.scale]
+    if not torch.isfinite(sr).all():
+        raise ValueError("Model produced non-finite pixels. Check the checkpoint and input.")
+    return sr
+
+
+def main() -> None:
+    args = parse_args()
+    model = load_model(args.checkpoint, args.scale, args.device)
+    lr = load_image(args.input).to(next(model.parameters()).device)
+    sr = reconstruct(model, lr)
     save_image(sr, args.output)
     print(f"Saved {args.output}")
 

@@ -24,7 +24,7 @@ TGSR follows a **TDE to DAR** pipeline:
 
 1. **Token-wise Degradation Estimator (TDE).** Degradation Descriptor Extraction collects degradation evidence while preserving token correspondence. Adaptive Degradation Aggregation summarizes the descriptors into image-adaptive degradation-conditioned restoration states, and Token-wise State Assignment associates each reconstruction token with these states.
 2. **Degradation-Aware Reconstruction (DAR).** The states and assignments estimated once by TDE are shared by all reconstruction blocks, keeping the reconstruction process conditioned on the same degradation representation.
-3. **Degradation-Aware Grouped Attention Block (DGAB).** Each block combines Intra-Group Self-Attention, Inter-Group Cross-Attention, and Lightweight Window-based Self-Attention to model within-group dependencies, exchange information across groups, and refine local context.
+3. **Degradation-Aware Grouped Attention Block (DGAB).** Each block combines Intra-Group Self-Attention, Restoration-State Cross-Attention, and Lightweight Window-based Self-Attention. Tokens are sorted by their most likely state and processed in fixed-size groups with overlapping key/value windows. Group boundaries can span adjacent states. Tokens also query the shared restoration states for global guidance.
 
 The implementation can return the TDE descriptors, assignments, states, and assignment logits for controlled analyses and visualization.
 
@@ -62,7 +62,7 @@ datasets/
 └── RealSR/
 ```
 
-The low-resolution inputs for controlled synthetic tests should be generated with the degradation settings reported in the manuscript. Training and test data are not redistributed by this repository.
+The low-resolution inputs for controlled synthetic tests should be generated with the degradation settings reported in the manuscript. Five Set5 image pairs are included for checking the pipeline. Supply the other datasets separately.
 
 ## ImageNet-Test-100
 
@@ -85,7 +85,13 @@ The script reads the archive index directly, so extraction is optional. Matching
 
 ## Inference
 
-Run TGSR on one low-resolution image:
+This repository provides model code and sample images. Pretrained checkpoints and a complete training recipe are not included. The following CPU check uses random weights to verify the forward pass only:
+
+```bash
+python -c "import torch; from model import TGSR; torch.manual_seed(0); model = TGSR(upscale=4).eval(); sr = model(torch.rand(1,3,32,32)); print(sr.shape)"
+```
+
+Expected shape: `torch.Size([1, 3, 128, 128])`. For actual inference, replace the example checkpoint path below with a compatible trained checkpoint for your scale:
 
 ```bash
 python inference.py \
@@ -97,6 +103,15 @@ python inference.py \
 
 Use `--device cpu` when CUDA is unavailable. The checkpoint loader accepts a plain state dictionary or dictionaries stored under `state_dict` or `model`.
 
+Use `model(lr, return_vis=True)` for detached TDE visualization tensors. With TDE enabled, `sr, aux = model(lr, return_aux=True)` exposes the kernel and differentiable TDE outputs, including `aux["tde"]["descriptors"]` and `aux["tde"]["assignment_logits"]`. The hard sort and detached kernel block reconstruction-loss gradients to the assignment projections and kernel estimator, respectively. Training those parameters requires additional supervision or a differentiable routing path.
+
+To evaluate a compatible checkpoint with the isotropic blur script, run from the repository root:
+
+```bash
+python test/mytest_iso.py --hr datasets/Set5/HR --checkpoint checkpoints/tgsr_x4.pth.tar --scale 4 --device cpu
+```
+
+The script crops HR dimensions to multiples of the scale, applies a reflection-padded 21×21 Gaussian (skipped for zero blur), then downsamples with PyTorch antialiased bicubic interpolation and rounds to 8-bit RGB. It reports mean per-image Y-channel PSNR and SSIM after shaving the scale in HR pixels from each edge. The default blur widths are `0 1.2 2.4 3.6`. Use `--sigmas` to select a subset. Exact benchmark replication also requires the original weights and matching degradation settings.
 
 ## Repository structure
 
@@ -111,7 +126,7 @@ TGSR/
 ├── scripts/
 │   └── select_imagenet_test_100.py
 ├── test/
-│   └── smoke_test.py
+│   └── mytest_iso.py               # isotropic blur evaluation
 ├── utils/
 ├── inference.py
 └── requirements.txt
