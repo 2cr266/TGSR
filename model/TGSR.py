@@ -146,13 +146,19 @@ class TokenwiseDegradationEstimator(nn.Module):
             base_queries + torch.softmax(state_scores, dim=-1) @ self.state_v(descriptors)
         )
 
-        desc_embed = F.normalize(self.assignment_d(descriptors), dim=-1)
-        state_embed = F.normalize(self.assignment_s(states), dim=-1)
-        assignment_logits = torch.matmul(desc_embed, state_embed.transpose(-1, -2))
-        if self.training:
-            assignments = F.gumbel_softmax(assignment_logits, tau=tau, hard=hard, dim=-1)
-        else:
-            assignments = torch.softmax(assignment_logits / tau, dim=-1)
+        # Only center the routing features. An image-wide descriptor offset
+        # otherwise gives every token the same preference for a single state.
+        local = descriptors - descriptors.mean(dim=1, keepdim=True)
+        desc_embed = F.normalize(self.assignment_d(local), dim=-1, eps=1e-6)
+        state_embed = F.normalize(self.assignment_s(states), dim=-1, eps=1e-6)
+        # Scale cosine scores to compensate for their 1/sqrt(dim) spread.
+        # Use the same ranking for training windows and inference groups.
+        assignment_logits = (desc_embed @ state_embed.transpose(-1, -2)) * math.sqrt(self.dim)
+        assignments = torch.softmax(assignment_logits / tau, dim=-1)
+        if self.training and hard:
+            # Optional straight-through one-hot output for direct TDE callers.
+            selected = F.one_hot(assignments.argmax(-1), self.num_states).to(assignments)
+            assignments = selected + (assignments - assignments.detach())
 
         return {
             'descriptors': descriptors,
@@ -198,7 +204,7 @@ class IntraGroupSelfAttention(nn.Module):
         paded_v = rearrange(paded_v, "b ng (h d) gs -> b ng h gs d", h=self.heads)
         routing_bias = None
         if self.training and assignments is not None:
-            # Sorting selects candidate windows. Keep the soft Gumbel probabilities
+            # Sorting selects candidate windows. Keep the soft routing probabilities
             # in the graph and mirror the exact K/V permutation and tail padding.
             probs = assignments.gather(1, idx_last.expand_as(assignments))
             probs = torch.cat((probs, probs.index_select(1, tail)), dim=1)
@@ -909,15 +915,17 @@ class TGSR(nn.Module):
 
     def forward(self, lr, return_aux=False, return_vis=False):
 
+        # Keep the SR loss connected for joint training. To freeze a pretrained
+        # estimator explicitly, call model.kernel_estimator.requires_grad_(False).
         kernel = self.kernel_estimator(lr)
         if return_vis:
-            sr, tde_vis = self.reconstruction(lr, kernel.detach(), return_vis=True)
+            sr, tde_vis = self.reconstruction(lr, kernel, return_vis=True)
             return sr, {'kernel': kernel, 'tde': tde_vis}
 
         if return_aux:
-            sr, tde = self.reconstruction(lr, kernel.detach(), return_aux=True)
+            sr, tde = self.reconstruction(lr, kernel, return_aux=True)
             return sr, {'kernel': kernel, 'tde': tde}
-        return self.reconstruction(lr, kernel.detach())
+        return self.reconstruction(lr, kernel)
 
     def export_tde_visualization_inputs(self, lr, out_dir, prefix='tde', sample_idx=0):
         was_training = self.training
